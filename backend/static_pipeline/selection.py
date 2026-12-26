@@ -283,27 +283,29 @@ class FfmpegMediaBackend:
                 script.write(",".join(filters))
                 script_path = Path(script.name)
             output_pattern = destination / "frame_%06d.png"
-            subprocess.run(
-                [
-                    self.ffmpeg_binary,
-                    "-y",
-                    "-loglevel",
-                    "error",
-                    "-noautorotate",
-                    "-i",
-                    str(path),
-                    "-filter_script:v",
-                    str(script_path),
-                    "-vsync",
-                    "0",
-                    "-start_number",
-                    "0",
-                    str(output_pattern),
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+
+            def extract(filter_option: str, sync_option: str, sync_mode: str) -> None:
+                subprocess.run(
+                    [
+                        self.ffmpeg_binary, "-y", "-loglevel", "error",
+                        "-noautorotate", "-i", str(path),
+                        filter_option, str(script_path), sync_option, sync_mode,
+                        "-start_number", "0", str(output_pattern),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                )
+
+            # Keep the filter in a file: long frame lists exceed Windows argv limits.
+            # Retry old syntax only on option parsing errors, never on decoding errors.
+            try:
+                extract("-/filter:v", "-fps_mode", "passthrough")
+            except subprocess.CalledProcessError as exc:
+                if not re.search(r"Unrecognized option '(/filter(:v)?|fps_mode)'", exc.stderr or ""):
+                    raise
+                extract("-filter_script:v", "-vsync", "0")
         finally:
             if script_path is not None:
                 script_path.unlink(missing_ok=True)

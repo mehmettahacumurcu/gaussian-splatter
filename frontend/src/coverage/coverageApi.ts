@@ -11,6 +11,12 @@ export interface CoverageSummary {
   count_percentiles: Record<string, number>;
   good_count: number;
   weak_score: number;
+  street?: {
+    sampled_cameras: number;
+    multi_source_share: number;
+    narrow_angle_share: number;
+    min_angle_deg: number;
+  };
 }
 
 export interface CoverageMeta {
@@ -28,6 +34,8 @@ export interface CoverageMeta {
 }
 
 export interface CoverageView {
+  source?: string;
+  empty_share?: number;
   index: number;
   name: string;
   test: boolean;
@@ -56,7 +64,7 @@ export function listCoverage(): Promise<CoverageMeta[]> {
   return fetchJson<CoverageMeta[]>("/coverage");
 }
 
-export function startCoverage(req: { path: string; ply_path?: string; sparse_dir?: string; name?: string }): Promise<CoverageStarted> {
+export function startCoverage(req: { path: string; ply_path?: string; sparse_dir?: string; name?: string; street?: boolean }): Promise<CoverageStarted> {
   return fetchJson<CoverageStarted>("/coverage", {
     method: "POST",
     headers: { "Content-Type": "application/json" },

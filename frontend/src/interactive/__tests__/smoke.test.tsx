@@ -1,5 +1,5 @@
-import { render, screen } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { fireEvent, render, screen } from '@testing-library/react'
+import { describe, expect, it, vi } from 'vitest'
 
 describe('InteractivePage module smoke', () => {
   it('exports the InteractivePage component', async () => {
@@ -9,12 +9,25 @@ describe('InteractivePage module smoke', () => {
 })
 
 describe('WorldSelector', () => {
-  it('renders a select with at least the built-in option', async () => {
+  it('discovers exported streets and keeps the built-in option', async () => {
     const { WorldSelector } = await import('../WorldSelector')
-    render(<WorldSelector value={null} onChange={() => {}} />)
-    const selector = screen.getByTestId('world-selector') as HTMLSelectElement
-    expect(selector).toBeTruthy()
-    // Default option ("— built-in test room —") + 3 fixture worlds = 4 options minimum.
-    expect(selector.options.length).toBeGreaterThanOrEqual(1)
+    const select = vi.fn()
+    let catalog = [{ slug: 'trial', title: 'Trial' }]
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true, json: async () => catalog,
+    })))
+    try {
+      render(<WorldSelector value={null} onChange={select} />)
+      const selector = screen.getByTestId('world-selector') as HTMLSelectElement
+      expect(await screen.findByRole('option', { name: 'Trial' })).toBeTruthy()
+      expect(selector.options[0].value).toBe('')
+      fireEvent.change(selector, { target: { value: 'trial' } })
+      expect(select).toHaveBeenCalledWith(expect.objectContaining({ slug: 'trial', street: true }))
+      catalog = [...catalog, { slug: 'trial-B', title: 'Second walk' }]
+      fireEvent.focus(window)
+      expect(await screen.findByRole('option', { name: 'Second walk' })).toBeTruthy()
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

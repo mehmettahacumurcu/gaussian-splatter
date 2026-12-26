@@ -23,6 +23,7 @@ def setting(default, title, section='Ayarlar', description='', when=None, **cons
 
 
 class PreprocessSettings(StrictModel):
+    street_gate: bool = setting(False, 'Sokak çekimini denetle', description='Geometri öncesi her klibin kaydını, zaman boşluklarını ve ortak nokta izlerini denetler. Uyarlamalı örnekleme için timestamps.json gerekir.')
     quality: Literal['low', 'medium', 'high', 'extreme'] = setting('high', 'Kalite')
     camera_model: Literal['simple-pinhole', 'pinhole', 'radial', 'opencv', 'full-opencv', 'opencv-fisheye', 'thin-prism-fisheye', 'equirectangular'] = setting('opencv', 'Kamera / objektif')
     camera_mode: Literal['single', 'folder', 'image'] = setting('folder', 'Kamera paylaşımı', description='single: tek kamera · folder: klasör başına · image: görüntü başına')
@@ -139,13 +140,7 @@ def _shared_bootstrap():
     found = {n.name for n in picked if isinstance(n, ast.FunctionDef)}
     if found != functions:
         raise ValueError('Spirula logging template drift')
-    text = ast.unparse(ast.Module(body=picked, type_ignores=[]))
-    # Record tolerated partial/geometry exit codes too; no failure is silently called success.
-    marker = 'if proc.returncode not in accepted_exit_codes:'
-    if text.count(marker) != 1:
-        raise ValueError('Spirula process runner drift')
-    text = text.replace(marker, "log.write(f'\\nEXIT_CODE: {proc.returncode}\\n')\n            " + marker)
-    return text
+    return ast.unparse(ast.Module(body=picked, type_ignores=[]))
 
 
 def build_preprocess_notebook(spec: PreprocessSpec, *, source: NotebookSource):
@@ -160,6 +155,8 @@ def build_preprocess_notebook(spec: PreprocessSpec, *, source: NotebookSource):
     installer = installer.replace("'vulkan-tools'", "'vulkan-tools', 'ffmpeg'")
     installer += "\nimport sys\nrun_logged('python_dependencies', [sys.executable, '-c', 'import cv2, numpy, PIL'], timeout=60)\n"
     runtime = (TEMPLATES / 'spirula_preprocess_runtime.py').read_text(encoding='utf8')
+    if spec.settings.street_gate:
+        runtime = (TEMPLATES.parents[1] / 'street/gate.py').read_text(encoding='utf8') + '\n\n' + runtime
     nb = nbformat.v4.new_notebook(cells=[
         md('# Spirula · Dataset hazırlama\n\nVideo ve fotoğraflardan **yalnız preprocessing**. GPU seç, Drive hesabını bağla ve hücreleri sırayla çalıştır. '
            'Eğitim ayrı notebook’ta yapılır. Kaynaklar yerel diske kopyalanır; tüm SfM bileşenleri saklanır. '

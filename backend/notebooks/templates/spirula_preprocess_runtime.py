@@ -71,8 +71,7 @@ def registered_names(path, cameras=None, image_ids=None):
                 name.extend(char)
             else:
                 raise ValueError('COLMAP image name too long')
-            name = name.decode('utf8')
-            safe_image_name(name)
+            name = safe_image_name(name.decode('utf8')).as_posix()
             names.append(name)
             n, = struct.unpack('<Q', read(8))
             if f.tell() + n * 24 > size:
@@ -111,14 +110,15 @@ def validate_model(folder):
     point_ids = set()
     with (folder / 'points3D.bin').open('rb') as f:
         count, = struct.unpack('<Q', read(f, 8))
-        if count > (folder / 'points3D.bin').stat().st_size // 51:
+        size = (folder / 'points3D.bin').stat().st_size
+        if count > size // 51:
             raise ValueError('Invalid COLMAP point count')
         for _ in range(count):
             point, x, y, z, r, g, b, error, tracks = struct.unpack('<Q3d3BdQ', read(f, 51))
             if point in point_ids or not all(math.isfinite(v) for v in (x, y, z, error)):
                 raise ValueError('Invalid COLMAP point record')
             point_ids.add(point)
-            if tracks > (folder / 'points3D.bin').stat().st_size // 8:
+            if tracks > (size - f.tell()) // 8:
                 raise ValueError('Invalid COLMAP point track count')
             for _ in range(tracks):
                 image, observation = struct.unpack('<ii', read(f, 8))
@@ -129,26 +129,132 @@ def validate_model(folder):
     return names
 
 
-def validate_maps(root, names, depth):
+def validate_training_inputs(dataset, names):
+    """A test image entering SfM would leak geometry even in filename eval mode."""
+    from PIL import Image
+    names = list(names)
+    stems = {safe_image_name(n).with_suffix('').as_posix().casefold() for n in names}
+    if not names or len(stems) != len(names):
+        raise ValueError('Empty dataset or duplicate image stems')
+    holdout = dataset / 'holdout.json'
+    reserved = set()
+    if holdout.exists():
+        split = json.loads(holdout.read_text(encoding='utf8'))
+        if not isinstance(split, dict) or not split.get('test'):
+            raise ValueError('Invalid holdout.json: expected non-empty test list')
+        for key in ('test', 'buffer'):
+            group = split.get(key, [])
+            if not isinstance(group, list) or any(not isinstance(n, str) for n in group):
+                raise ValueError(f'Invalid holdout.json: {key}')
+            reserved.update(safe_image_name(n).with_suffix('').as_posix().casefold() for n in group)
+        if 'train' in split and (not isinstance(split['train'], list) or not set(names) <= set(split['train'])):
+            raise ValueError('Unexpected training frame outside the frozen holdout.json train list')
+        if 'sha256' in split:
+            digests = split['sha256']
+            blocked = split['test'] + split.get('buffer', [])
+            # A test-only manifest can carry just the withheld hashes. A full
+            # split freezes both lists and must also verify all training hashes.
+            required = blocked + (names if 'train' in split else [])
+            if not isinstance(digests, dict) or any(not isinstance(digests.get(n), str) or
+                                                    not re.fullmatch('[a-f0-9]{64}', digests[n])
+                                                    for n in required):
+                raise ValueError('Incomplete holdout.json SHA-256 records')
+            blocked_digests = {digests[n] for n in blocked}
+            for name in names:
+                with (dataset / 'images' / name).open('rb') as stream:
+                    digest = sha256_stream(stream)
+                if digest != digests.get(name, digest) or digest in blocked_digests:
+                    raise ValueError(f'Changed training frame or renamed test/buffer image: {name}')
+    conflicts = sorted(n for n in stems if n in reserved or
+                       any(p.startswith(('test_', 'eval_')) or p in ('test', 'eval') for p in PurePosixPath(n).parts))
+    if conflicts:
+        raise ValueError(f'Remove test/buffer frames before SfM: {conflicts[:5]}')
+    mask_dir = dataset / 'masks'
+    settings = dataset / 'preprocess_settings.json'
+    if settings.is_file():
+        cfg = json.loads(settings.read_text(encoding='utf8'))['settings']
+        if (cfg.get('mask_objects') or cfg.get('static_mask')) and not mask_dir.is_dir():
+            raise ValueError('Preprocessing requested masks but masks/ is missing')
+    if mask_dir.exists():
+        for name in names:
+            rel = Path(safe_image_name(name))
+            mask = mask_dir / rel.with_suffix('.png')
+            if not mask.is_file():
+                raise ValueError(f'Missing mask: {mask}')
+            with Image.open(dataset / 'images' / rel) as original, Image.open(mask) as generated:
+                generated.load()
+                if (generated.format != 'PNG' or generated.mode != 'L' or
+                        generated.size != original.size or not generated.getbbox()):
+                    raise ValueError(f'Invalid/empty mask: {mask}')
+    return {'masks': len(names) if mask_dir.exists() else 0, 'holdout_and_buffer': len(reserved)}
+
+
+def street_requirements(dataset, enabled, min_sources):
+    """A gated preprocessing ZIP retains its safety checks during training."""
+    path = dataset / 'preprocess_settings.json'
+    if path.is_file():
+        spec = json.loads(path.read_text(encoding='utf8'))
+        if spec['settings'].get('street_gate'):
+            return max(len(spec['inputs']), min_sources if enabled else 1)
+    return min_sources if enabled else 0
+
+
+def select_training_model(dataset, image_names):
+    folders = sorted((p for p in (dataset / 'sparse').glob('*') if p.is_dir() and p.name.isdigit()),
+                     key=lambda p: int(p.name))
+    if not folders:
+        raise ValueError('SfM: no sparse model')
+    components = {p: set(validate_model(p)) for p in folders}
+    union = set().union(*components.values())
+    if union - image_names:
+        raise ValueError(f'COLMAP references missing images: {sorted(union - image_names)[:5]}')
+    best = max(folders, key=lambda p: len(components[p]))
+    count = len(components[best])
+    with (best / 'points3D.bin').open('rb') as stream:
+        if not struct.unpack('<Q', stream.read(8))[0]:
+            raise ValueError('Selected COLMAP model has no 3D points')
+    return best, {'input_images': len(image_names), 'registered_images': count,
+                  'total_registered_across_components': len(union),
+                  'coverage': count / len(image_names), 'selected_coverage': count / len(image_names),
+                  'registered_union': len(union), 'union_coverage': len(union) / len(image_names),
+                  'dominant_component_share': count / len(union), 'component_count': len(folders),
+                  'component_registered_images': [(str(k), len(v)) for k, v in components.items()],
+                  'selected_model': best.name, 'selected_reconstruction': str(best)}
+
+
+def validate_maps(root, names, depth, max_size=None):
     import cv2
     import numpy as np
+    from PIL import Image
     counts = {'normals': 0, 'depths': 0}
     for name in names:
         relative = Path(safe_image_name(name)).with_suffix('.png')
         normal_shape = None
         for kind in ('normals', 'depths') if depth else ('normals',):
             path = root / kind / relative
-            img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED) if path.is_file() else None
+            raw = path.read_bytes() if path.is_file() else b''
+            img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_UNCHANGED) if raw.startswith(b'\x89PNG\r\n\x1a\n') else None
             if img is None or img.size == 0 or not np.isfinite(img).all():
                 raise ValueError(f'Missing/unreadable geometry map: {path}')
             if kind == 'normals':
-                if img.ndim != 3 or img.shape[2] not in (3, 4):
+                if img.ndim != 3 or img.shape[2] not in (3, 4) or img.dtype != np.uint8:
                     raise ValueError(f'Invalid normal map: {path}')
                 normal_shape = img.shape[:2]
+                if max_size is not None:
+                    with Image.open(root / 'images' / name) as original:
+                        scale = min(1, max_size / max(original.size))
+                        if any(abs(d - src * scale) > 1 for d, src in zip(normal_shape, original.size[::-1])):
+                            raise ValueError(f'Unexpected geometry map dimensions: {path}: {normal_shape}')
             elif img.ndim != 2 or img.dtype != np.uint16 or not np.any(img > 0) or img.shape != normal_shape:
                 raise ValueError(f'Invalid depth map: {path}')
             counts[kind] += 1
     return counts
+
+
+def validate_geometry_maps(root, names, depth, max_size, code, log):
+    if code and (code != -11 or not re.search(r'done:\s*' + str(len(names)) + r' written\b', log)):
+        raise ValueError(f'Geometry failed or completion marker missing: {code}')
+    return validate_maps(root, names, depth, max_size)
 
 
 class Preprocessor:
@@ -229,6 +335,8 @@ class Preprocessor:
         for index, entry in enumerate(self.config['inputs']):
             prefix = '' if len(self.config['inputs']) == 1 else f'input_{index + 1:02d}'
             source = self.drive_root / entry['path']
+            if source.name.casefold().startswith(('test_', 'eval_')):
+                raise ValueError(f'Remove evaluation inputs before SfM: {source}')
             dest = image_root / prefix
             dest.mkdir(parents=True, exist_ok=True)
             masks = self.dataset / 'masks' / prefix
@@ -253,7 +361,7 @@ class Preprocessor:
                     args += [*self.mask_options(), '--mask-mode', 'image', '--mask-out', masks]
                 self.command(f'frames_{index}', args)
                 self.sources.append({'prefix': prefix, 'telemetry': str(local), 'fps': rate})
-                extraction.append({'input': entry['path'], 'source_fps': rate, 'skip': skip,
+                extraction.append({'input': entry['path'], 'prefix': prefix, 'source_fps': rate, 'skip': skip,
                                    'target_fps': entry['fps'], 'nominal_fps': rate / skip,
                                    'adaptive': self.s['adaptive_fps']})
             else:
@@ -280,7 +388,10 @@ class Preprocessor:
                         single.mkdir(parents=True, exist_ok=True)
                         link = single / file.name
                         if not link.exists():
-                            link.symlink_to(file.resolve())
+                            try:
+                                link.hardlink_to(file.resolve())
+                            except OSError:
+                                shutil.copy2(file, link)
                         self.command(f'photo_masks_{index}_{file_index}', ['sam', 'track', '--frames', single,
                             '--out', temp, '--max-frames', 1, *model_options])
                         target = masks / file.relative_to(dest).with_suffix('.png')
@@ -299,7 +410,9 @@ class Preprocessor:
             self.command('static_masks', args)
         if self.s['mask_objects'] or self.s['static_mask']:
             self.validate_masks()
+        validate_training_inputs(self.dataset, [p.relative_to(image_root).as_posix() for p in image_files(image_root)])
         self.write_json(self.reports / 'extraction.json', extraction)
+        self.write_json(self.dataset / 'extraction.json', extraction)
         self.write_json(self.work / 'capture_manifest.json', {'captures': self.sources})
         print('SfM girişi:', len(names), 'görüntü')
 
@@ -351,10 +464,11 @@ class Preprocessor:
     def reconstruct(self):
         self.report = {}
         self.write_json(self.reports / 'sfm_report.json', self.report)
+        input_names = {p.relative_to(self.dataset / 'images').as_posix() for p in image_files(self.dataset / 'images')}
+        validate_training_inputs(self.dataset, input_names)
         log = self.command('sfm', self.sfm_args(), accepted=(0, 3))
         components = []
         all_names = set()
-        input_names = {p.relative_to(self.dataset / 'images').as_posix() for p in image_files(self.dataset / 'images')}
         for folder in sorted((self.dataset / 'sparse').glob('*')):
             if not folder.is_dir() or not folder.name.isdigit():
                 continue
@@ -373,7 +487,7 @@ class Preprocessor:
         selected = components[0]
         error = re.search(r'Reprojection error:\s*mean\s+([\d.]+)\s*px', log)
         self.report = {'input_images': total, 'registered_union': len(all_names),
-            'coverage': len(all_names) / total, 'components': components,
+            'coverage': len(all_names) / total, 'union_coverage': len(all_names) / total, 'components': components,
             'selected_model': selected['model'], 'selected_images': selected['images'],
             'selected_coverage': selected['images'] / total,
             'dominant_share': selected['images'] / len(all_names),
@@ -382,6 +496,15 @@ class Preprocessor:
             'warnings': []}
         if self.report['selected_coverage'] < 0.8 or len(components) > 1:
             self.report['warnings'].append('Çekim eksik veya birden çok bileşen var. Eğitimden önce bileşenleri incele.')
+        if self.s.get('street_gate'):
+            # Generated notebooks embed the standalone gate above this recipe.
+            gate = globals().get('check_street')
+            if gate is None:
+                from backend.street.gate import check_street as gate
+            self.report['street'] = gate(self.dataset, min_sources=len(self.config['inputs']),
+                                         output=self.reports / 'street_report.json')
+            if not self.report['street']['passed']:
+                self.report['warnings'].append('Sokak denetimi başarısız. Geometri ve eğitim için çekimi inceleyin.')
         self.write_json(self.reports / 'sfm_report.json', self.report)
         return self.report
 
@@ -391,6 +514,8 @@ class Preprocessor:
             return
         if not self.report:
             raise ValueError('Önce SfM ve kalite raporu hücresini çalıştır.')
+        if self.s.get('street_gate') and not self.report.get('street', {}).get('passed'):
+            raise ValueError('Sokak denetimi başarısız. street_report.json dosyasını inceleyin.')
         self.report.pop('geometry', None)
         self.write_json(self.reports / 'sfm_report.json', self.report)
         selected = self.dataset / 'sparse' / self.report['selected_model']
@@ -398,9 +523,15 @@ class Preprocessor:
         root = self.work / 'geometry_dataset'
         (root / 'sparse').mkdir(parents=True, exist_ok=True)
         # Only symlink within the notebook's private working directory.
-        for link, target in [(root / 'images', self.dataset / 'images'), (root / 'sparse/0', selected)]:
+        links = [(root / 'images', self.dataset / 'images'), (root / 'sparse/0', selected)]
+        if (self.dataset / 'masks').is_dir():
+            links.append((root / 'masks', self.dataset / 'masks'))
+        for link, target in links:
             if not link.exists():
-                link.symlink_to(target.resolve(), target_is_directory=True)
+                try:
+                    link.symlink_to(target.resolve(), target_is_directory=True)
+                except OSError:
+                    shutil.copytree(target, link)
             elif link.resolve() != target.resolve():
                 raise ValueError(f'Selected geometry dataset changed: {link}')
         args = ['geometry', root, '--model', self.s['geometry_model'], '--max-size', self.s['geometry_max_size'],
@@ -408,10 +539,9 @@ class Preprocessor:
         if self.s['generate_depth']:
             args += ['--depth', '--depth-units', 'relative']
         log = self.command('geometry', args, accepted=(0, -11))
-        counts = validate_maps(root, names, self.s['generate_depth'])
+        counts = validate_geometry_maps(root, names, self.s['generate_depth'], self.s['geometry_max_size'],
+                                        -11 if 'EXIT_CODE: -11' in log else 0, log)
         if 'EXIT_CODE: -11' in log:
-            if not re.search(r'done:\s*\d+ written', log):
-                raise ValueError('Geometry crashed without completion marker')
             self.report['warnings'].append('Geometri işlemi çıkışta çöktü (-11). Tüm seçili görüntülerin haritaları okunup doğrulandı; neden henüz bilinmiyor.')
         for kind in ('normals', 'depths') if self.s['generate_depth'] else ('normals',):
             shutil.copytree(root / kind, self.dataset / kind, dirs_exist_ok=True)

@@ -177,6 +177,7 @@ def test_geometry_crash_requires_every_selected_map_before_packaging(tmp_path, m
     prep = Preprocessor(spec().model_dump(), tmp_path, 'spirula', 'auto', run)
     model(prep.dataset / 'sparse/0', ['a.jpg'])
     (prep.dataset / 'images').mkdir()
+    Image.new('RGB', (8, 6)).save(prep.dataset / 'images/a.jpg')
     prep.report = {'selected_model': '0', 'warnings': [], 'geometry': {'old': True}}
     if missing:
         with pytest.raises(ValueError, match='map'):

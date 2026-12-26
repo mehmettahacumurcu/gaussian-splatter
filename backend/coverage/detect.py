@@ -7,10 +7,12 @@ scene (``output/ply/*.ply`` + ``colmap/sparse/0`` + ``frames``).
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
-from .colmap import has_model
+from ..street.gate import training_identity
+from .colmap import ColmapError, has_model, read_cameras
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 _MAX_DEPTH = 6
@@ -40,15 +42,45 @@ def _is_splat(path: Path) -> bool:
 
 def find_sparse(root: Path, max_depth: int = _MAX_DEPTH) -> list[Path]:
     found = [d for d, _ in _walk(root, max_depth) if has_model(d)]
-    # A model in sparse/0 beats loose copies; ties go to the larger model.
-    return sorted(found, key=lambda d: (d.name != "0", -_model_size(d), str(d)))
+    return sorted(found, key=lambda d: (*_rank(d), str(d)))
 
 
-def _model_size(d: Path) -> int:
-    for name in ("images.bin", "images.txt"):
-        if (d / name).is_file():
-            return (d / name).stat().st_size
-    return 0
+def _rank(folder: Path) -> tuple[int, int]:
+    # Old runs may not have hashes. Prefer the trainer's staged copy, then
+    # the actual image count (bytes depend mostly on keypoint density).
+    staged = folder.parts[-3:] in {
+        ("train_dataset", "sparse", "0"), ("diagnostic_dataset", "sparse", "0")}
+    try:
+        return (0 if staged else 1, -len(read_cameras(folder)))
+    except (OSError, ColmapError, IndexError, ValueError) as exc:
+        raise DetectError(f"COLMAP modeli okunamadı: {folder}") from exc
+
+
+def _manifest_pair(start: Path, explicit_ply: Path | None, explicit_model: Path | None):
+    for base in [start, *list(start.parents)[:_MAX_DEPTH]]:
+        path = base / "manifest.json"
+        if not path.is_file():
+            continue
+        try:
+            manifest = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(manifest, dict) or "training_identity" not in manifest:
+                continue
+            expected = manifest["training_identity"]
+            paths = [Path(expected[k]) for k in ("ply", "model")]
+            if any(p.anchor or ".." in p.parts for p in paths):
+                raise ValueError("Invalid run-relative path")
+            ply, model = (base / p for p in paths)
+            actual = training_identity(ply, model, base)
+            if explicit_ply is not None and not explicit_ply.samefile(ply):
+                raise ValueError("Different PLY")
+            if explicit_model is not None and not explicit_model.samefile(model):
+                raise ValueError("Different COLMAP model")
+            if actual != expected:
+                raise ValueError("Camera names or file hashes changed")
+            return ply, model
+        except (ValueError, OSError, TypeError, KeyError) as exc:
+            raise DetectError(f"Eğitimdeki PLY ve kameralar doğrulanamadı: {path} ({exc})") from exc
+    return None
 
 
 def find_splats(root: Path) -> list[Path]:
@@ -81,6 +113,14 @@ def detect(path: str = "", ply_path: str = "", sparse_dir: str = "") -> tuple[Pa
         ply_path = ply_path or str(root)
         root = None
 
+    explicit_ply = Path(ply_path).expanduser() if ply_path.strip() else None
+    explicit_model = Path(sparse_dir).expanduser() if sparse_dir.strip() else None
+    start = root or (explicit_ply.parent if explicit_ply is not None else None)
+    if start is not None:
+        verified = _manifest_pair(start, explicit_ply, explicit_model)
+        if verified:
+            return verified
+
     if ply_path.strip():
         ply = Path(ply_path).expanduser()
         if not ply.is_file():
@@ -92,6 +132,9 @@ def detect(path: str = "", ply_path: str = "", sparse_dir: str = "") -> tuple[Pa
         if not plys:
             raise DetectError(f"Klasörde splat .ply bulunamadı: {root}")
         ply = plys[0]
+        verified = _manifest_pair(ply.parent, ply, explicit_model)
+        if verified:
+            return verified
 
     if sparse_dir.strip():
         sparse = Path(sparse_dir).expanduser()
@@ -109,6 +152,8 @@ def detect(path: str = "", ply_path: str = "", sparse_dir: str = "") -> tuple[Pa
         for base, depth in bases:
             models = find_sparse(base, depth)
             if models:
+                if len(models) > 1 and _rank(models[0]) == _rank(models[1]):
+                    raise DetectError("Birden çok eşdeğer COLMAP modeli var. Model klasörünü belirt.")
                 sparse = models[0]
                 break
         if sparse is None:

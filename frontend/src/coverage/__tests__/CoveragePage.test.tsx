@@ -86,10 +86,30 @@ describe("CoveragePage", () => {
 
     // Only test views are listed until "eğitim" is ticked.
     expect(screen.queryByText("train_00001.png")).toBeNull();
-    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("checkbox", { name: "eğitim" }));
     await waitFor(() => expect(viewer.props?.view?.name).toBe("train_00001.png"));
     fireEvent.click(screen.getByText("▶"));
     expect(viewer.props?.view?.name).toBe("train_00002.png");
+  });
+
+  it("requests street diagnostics only when enabled and shows the selected frame's empty area", async () => {
+    api.getCoverage.mockResolvedValueOnce({
+      ...DETAIL,
+      summary: { ...DETAIL.summary, street: {
+        sampled_cameras: 90, multi_source_share: .35, narrow_angle_share: .22, min_angle_deg: 5,
+      } },
+      views: DETAIL.views.map(v => ({ ...v, source: "B", empty_share: .12 })),
+    });
+    api.startCoverage.mockRejectedValueOnce(new Error("Stopped"));
+    render(<CoveragePage active />);
+    fireEvent.click(await screen.findByText("ROOM2", { selector: "strong" }));
+    expect(await screen.findByText("%12.0 · B")).toBeTruthy();
+    expect(screen.getByText("%35.0")).toBeTruthy();
+    fireEvent.change(screen.getByPlaceholderText(/ROOM2/), { target: { value: "run" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Sokak analizi" }));
+    fireEvent.click(screen.getByRole("button", { name: "Kapsamayı hesapla" }));
+    await screen.findByRole("alert");
+    expect(api.startCoverage).toHaveBeenCalledWith({ path: "run", ply_path: "", sparse_dir: "", street: true });
   });
 
   it("keeps the viewer unmounted while the tab is hidden", async () => {

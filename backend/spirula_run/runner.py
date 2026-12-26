@@ -12,7 +12,6 @@ import os
 import re
 import shutil
 import socket
-import struct
 import subprocess
 import threading
 import time
@@ -22,9 +21,13 @@ from pathlib import Path
 from typing import Callable, Literal
 
 from . import settings as S
+from ..notebooks.templates.spirula_preprocess_runtime import (
+    registered_names, select_training_model, street_requirements, validate_geometry_maps, validate_training_inputs,
+)
+from ..street.gate import check_street, training_identity
 
 ProgressFn = Callable[[str, float, str, dict], None]
-IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp"}
 DEFAULT_BINARY = Path(r"E:\spirula.exe")
 VIEWER_PORT = 7007
 BELOW_NORMAL = 0x00004000
@@ -81,31 +84,34 @@ def parse_step(line: str) -> dict | None:
     return out
 
 
-def registered_names(images_bin: Path) -> list[str]:
-    names = []
-    with images_bin.open("rb") as f:
-        (count,) = struct.unpack("<Q", f.read(8))
-        for _ in range(count):
-            f.read(64)
-            name = bytearray()
-            while (c := f.read(1)) not in (b"\x00", b""):
-                name += c
-            names.append(name.decode("utf-8"))
-            (n2d,) = struct.unpack("<Q", f.read(8))
-            f.seek(24 * n2d, 1)
-    return names
-
-
 def link_dir(link: Path, target: Path) -> None:
-    """Directory link without admin rights: a junction on Windows, a symlink elsewhere."""
+    """Prefer a junction, fall back to file hardlinks/copies on restricted filesystems."""
+    if not link.exists() and link.resolve().is_relative_to(target.resolve()):
+        raise RunError("Çalışma klasörü girdi klasörünün içinde olamaz.")
     if link.exists() or link.is_symlink():
+        if link.resolve() != target.resolve():
+            raise RunError(f"Eski klasör bağlantısı: {link}")
         return
-    if os.name == "nt":
-        import _winapi
+    try:
+        if os.name == "nt":
+            import _winapi
 
-        _winapi.CreateJunction(str(target.resolve()), str(link))
-    else:
-        link.symlink_to(target.resolve(), target_is_directory=True)
+            _winapi.CreateJunction(str(target.resolve()), str(link))
+        else:
+            link.symlink_to(target.resolve(), target_is_directory=True)
+    except OSError:
+        # CreateJunction can leave an empty directory behind on WinError 5.
+        if link.exists():
+            if link.resolve() != link.absolute() or any(link.iterdir()):
+                raise
+            link.rmdir()
+
+        def link_or_copy(source, dest):
+            try:
+                os.link(source, dest)
+            except OSError:
+                shutil.copy2(source, dest)
+        shutil.copytree(target, link, copy_function=link_or_copy)
 
 
 @dataclass
@@ -115,6 +121,8 @@ class LocalRunRequest:
     input_path: Path
     settings: S.SpirulaSettings
     name: str = ""
+    additional_videos: tuple[Path, ...] = ()
+    mask_model: Path | None = None
 
 
 @dataclass
@@ -207,17 +215,10 @@ def _images(folder: Path) -> list[Path]:
 
 
 def _pick_model(dataset: Path, image_names: set[str]) -> tuple[Path, dict]:
-    models = sorted(p for p in (dataset / "sparse").glob("*") if (p / "images.bin").is_file())
-    if not models:
-        raise RunError(f"SfM model üretmedi: {dataset / 'sparse'}")
-    counts = {m: len(set(registered_names(m / "images.bin")) & image_names) for m in models}
-    best = max(counts, key=counts.get)
-    total = len(set().union(*(set(registered_names(m / "images.bin")) for m in models)) & image_names)
-    report = {"input_images": len(image_names), "registered_images": counts[best],
-              "coverage": counts[best] / max(len(image_names), 1),
-              "dominant_component_share": counts[best] / max(total, 1),
-              "component_count": len(models), "selected_reconstruction": str(best)}
-    return best, report
+    try:
+        return select_training_model(dataset, image_names)
+    except (OSError, ValueError) as exc:
+        raise RunError(f"SfM: {exc}") from exc
 
 
 def run_local(req: LocalRunRequest, data_root: Path, on_progress: ProgressFn,
@@ -232,46 +233,94 @@ def run_local(req: LocalRunRequest, data_root: Path, on_progress: ProgressFn,
     ctx.save()
     b = str(ctx.binary)
     dataset = ws / "dataset"
-    dataset.mkdir(exist_ok=True)
+    dataset.mkdir(exist_ok=False)
 
     # 1. Images
     on_progress("spirula_frames", 0.0, "Kareler hazırlanıyor", {})
     if req.input_mode == "video":
-        if not req.input_path.is_file():
-            raise RunError(f"Video bulunamadı: {req.input_path}")
+        videos = (req.input_path, *req.additional_videos)
         image_dir = dataset / "images"
-        image_dir.mkdir(exist_ok=True)
-        if not _images(image_dir):
-            skip = S.frame_skip(_video_fps(req.input_path), run.fps)
-            ctx.manifest["frame_skip"] = skip
-            ctx.run("frame_extract", S.extract_args(b, str(req.input_path), str(image_dir), skip), "spirula_frames")
+        extraction = []
+        for i, video in enumerate(videos, 1):
+            if video.name.casefold().startswith(("test_", "eval_")):
+                raise RunError(f"Test videosu eğitim girdisi olamaz: {video}")
+            if not video.is_file():
+                raise RunError(f"Video bulunamadı: {video}")
+            prefix = f"input_{i:02d}" if len(videos) > 1 else ""
+            dest = image_dir / prefix
+            dest.mkdir(parents=True, exist_ok=False)
+            rate = _video_fps(video)
+            skip = S.frame_skip(rate, run.fps)
+            adaptive = not run.street_gate
+            args = S.extract_args(b, str(video), str(dest), skip, adaptive=adaptive)
+            if req.mask_model:
+                args += ["--model", str(req.mask_model), "--mask-mode", "image", "--mask-keep", "background",
+                         "--text", "person;car;bus;truck;motorcycle;bicycle", "--dilate-ratio", "0.04",
+                         "--mask-out", str(dataset / "masks" / prefix)]
+            ctx.run("frame_extract" + prefix, args, "spirula_frames")
+            if req.mask_model and not (dataset / "masks" / prefix).is_dir():
+                raise RunError(f"SAM maskeleri üretilmedi: {video}")
+            if not _images(dest):
+                raise RunError(f"Video kare üretmedi: {video}")
+            extraction.append({"prefix": prefix, "input": str(video), "source_fps": rate,
+                               "skip": skip, "nominal_fps": rate / skip, "adaptive": adaptive})
+        ctx.manifest["extraction"] = extraction
+        (dataset / "extraction.json").write_text(json.dumps(extraction, indent=2), encoding="utf8")
         capture_kind = "video"
     else:
         src = req.input_path
         if not src.is_dir():
             raise RunError(f"Klasör bulunamadı: {src}")
         image_dir = src / "images" if (src / "images").is_dir() else src
-        capture_kind = "individual"
+        source_root = image_dir.parent if image_dir.name.lower() == "images" else src
+        capture_kind = "video" if run.street_gate else "individual"
         link_dir(dataset / "images", image_dir)
-        if req.input_mode == "dataset" and (src / "sparse").is_dir() and not (dataset / "sparse").exists():
-            link_dir(dataset / "sparse", src / "sparse")
+        if (source_root / "masks").exists():
+            if source_root == image_dir:
+                raise RunError("Görüntüler ve maskeler ayrı images/ ve masks/ klasörlerinde olmalı.")
+            link_dir(dataset / "masks", source_root / "masks")
+        for filename in ("extraction.json", "timestamps.json", "holdout.json", "preprocess_settings.json"):
+            if (source_root / filename).is_file():
+                shutil.copy2(source_root / filename, dataset / filename)
+        if req.input_mode == "dataset" and (source_root / "sparse").is_dir():
+            if not any((source_root / "sparse").glob("*/images.bin")):
+                raise RunError("Boş veya eksik sparse/ modeli.")
+            link_dir(dataset / "sparse", source_root / "sparse")
+    image_dir = dataset / "images"
     images = _images(image_dir)
     if len(images) < 10:
         raise RunError(f"En az 10 görüntü gerekli; bulunan: {len(images)}")
     image_names = {p.relative_to(image_dir).as_posix() for p in images}
     on_progress("spirula_frames", 1.0, f"{len(images)} kare", {"images": len(images)})
 
-    # 2. SfM (video always; folders only without an existing model)
-    has_model = any((dataset / "sparse").glob("*/images.bin"))
-    if req.input_mode != "dataset" or not has_model:
-        if not has_model:
-            on_progress("spirula_sfm", 0.0, f"SfM ({run.sfm_quality}) başlıyor", {})
-            _, text = ctx.run("sfm", S.sfm_args(b, str(image_dir), str(dataset), run, capture_kind), "spirula_sfm",
-                              accepted=(0, 3))
-            if "RESULT:" not in text:
-                raise RunError("SfM sonucu doğrulanamadı; logs/sfm.log'a bak.")
+    try:
+        ctx.manifest["inputs"] = validate_training_inputs(dataset, image_names)
+        min_sources = street_requirements(dataset, run.street_gate, run.street_min_sources)
+    except (OSError, ValueError) as exc:
+        raise RunError(str(exc)) from exc
+    ctx.save()
+
+    # 2. SfM. Each folder is a sequence with its own intrinsics.
+    if not any((dataset / "sparse").glob("*/images.bin")):
+        on_progress("spirula_sfm", 0.0, f"SfM ({run.sfm_quality}) başlıyor", {})
+        prefixes = tuple(sorted({p.parent.relative_to(image_dir).as_posix() for p in images}))
+        args = S.sfm_args(b, str(dataset / "images"), str(dataset), run,
+                          "video" if min_sources else capture_kind, sequences=prefixes)
+        _, text = ctx.run("sfm", args, "spirula_sfm", accepted=(0, 3))
+        if "RESULT:" not in text:
+            raise RunError("SfM sonucu doğrulanamadı. logs/sfm.log dosyasını incele.")
     best, report = _pick_model(dataset, image_names)
     ctx.manifest["sfm"] = report
+    if min_sources:
+        try:
+            street = check_street(dataset, min_sources=min_sources, fps=run.fps,
+                                  output=dataset / "street_report.json")
+        except (ValueError, OSError) as exc:
+            raise RunError(f"Sokak denetimi: {exc}") from exc
+        ctx.manifest["street"] = street
+        ctx.save()
+        if not street["passed"] or Path(street["model_path"]).resolve() != best.resolve():
+            raise RunError(f"Sokak denetimi başarısız: {street['failures']}")
     ctx.save()
     if (report["coverage"] < S.MIN_REGISTERED_COVERAGE or report["dominant_component_share"] < S.MIN_DOMINANT_COMPONENT_SHARE) \
             and not run.allow_partial:
@@ -279,24 +328,27 @@ def run_local(req: LocalRunRequest, data_root: Path, on_progress: ProgressFn,
                        f"%{report['dominant_component_share'] * 100:.0f}. 'Kısmi modele izin ver' ile devam edebilirsin.")
     on_progress("spirula_sfm", 1.0, f"SfM: {report['registered_images']}/{report['input_images']} kare kayıtlı", report)
 
-    # Geometry + training read the chosen model as sparse/0 (links, so nothing is copied).
+    # Geometry and training both read the selected model as sparse/0.
     train_ds = ws / "train_dataset"
     (train_ds / "sparse").mkdir(parents=True, exist_ok=True)
     link_dir(train_ds / "images", image_dir)
-    link_dir(train_ds / "sparse" / "0", best)
+    if ctx.manifest["inputs"]["masks"]:
+        link_dir(train_ds / "masks", dataset / "masks")
+    # Snapshot the selected model: a source dataset can be moved or overwritten later.
+    shutil.copytree(best, train_ds / "sparse" / "0")
+    names = registered_names(train_ds / "sparse" / "0" / "images.bin")
 
-    # 3. Geometry
+    # 3. Geometry. Even a clean process exit is insufficient without valid maps.
     on_progress("spirula_geometry", 0.0, f"Geometri ({run.geometry_model})", {})
+    code, log = ctx.run("geometry", S.geometry_args(b, str(train_ds), run), "spirula_geometry", accepted=(0, -11))
     try:
-        ctx.run("geometry", S.geometry_args(b, str(train_ds), run), "spirula_geometry")
-    except Cancelled:
-        raise
-    except RunError:
-        # Known Spirula crash after all maps are written (seen as -11 on Colab): accept if complete.
-        normals = list((train_ds / "normals").rglob("*.png")) if (train_ds / "normals").is_dir() else []
-        if len(normals) < report["registered_images"]:
-            raise
-        ctx.manifest["geometry_warning"] = "geometry süreci çöktü ama tüm normal haritaları yazılmış"
+        ctx.manifest["geometry"] = validate_geometry_maps(train_ds, names, run.generate_depth,
+                                                           S.GEOMETRY_MAX_SIZE, code, log)
+    except (ValueError, OSError) as exc:
+        raise RunError(f"Geometri: {exc}") from exc
+    if code:
+        ctx.manifest["geometry_warning"] = "Geometri çıkış hatası (-11). Tüm haritalar doğrulandı."
+    ctx.save()
     on_progress("spirula_geometry", 1.0, "Geometri hazır", {})
 
     # 4. Training with the live viewer
@@ -330,6 +382,7 @@ def run_local(req: LocalRunRequest, data_root: Path, on_progress: ProgressFn,
     except OSError:
         shutil.copy2(plys[-1], final)
     train = {k: last[k] for k in ("step", "total", "splats", "psnr") if k in last}
+    ctx.manifest["training_identity"] = training_identity(final, train_ds / "sparse" / "0", ws)
     ctx.manifest.update({"status": "completed", "splat": str(final), "train": train, "finished_at": time.time()})
     ctx.save()
     on_progress("spirula_export", 1.0, "Splat hazır", {"splat": str(final), **train})

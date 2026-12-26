@@ -76,6 +76,8 @@ class PipelineNotebookSpec(StrictModel):
     fps: int = Field(default=4, ge=1, le=30)
     model_name: str = Field(default='0', pattern=r'^\d+$')
     allow_partial: bool = False
+    street_gate: bool = False
+    street_min_sources: int = Field(default=2, ge=1, le=32)
     generate_depth: bool = True
     geometry_model: Literal['moge2-vits', 'moge2-vitb', 'moge2-vitl'] = 'moge2-vitb'
     sfm_quality: Literal['high', 'extreme'] | None = None  # None: the preset's value
@@ -255,9 +257,17 @@ def build_pipeline_notebook(spec: PipelineNotebookSpec, *, source: NotebookSourc
                 'TARGET_FPS': spec.fps, 'TRAIN_ITERATIONS': steps, 'TRAIN_CAP_MAX': cap,
                 'MIN_TRAIN_VRAM_GIB': vram, 'GEOMETRY_MODEL': spec.geometry_model,
                 'ALLOW_PARTIAL_RECONSTRUCTION': spec.allow_partial, 'GENERATE_DEPTH': spec.generate_depth,
+                'STREET_GATE': spec.street_gate, 'STREET_MIN_SOURCES': spec.street_min_sources,
                 'TRAIN_RESOLUTION_DIVISOR': spec.resolution_divisor, 'TRAIN_APPEARANCE': spec.appearance,
                 'FLOATER_SUPPRESSION': spec.floater_suppression})
             sfm_quality = spec.sfm_quality or cfg['sfm_quality']
+            # Embed the same validators used on Windows. No repository checkout
+            # or dynamic fetch is required in a fresh Colab runtime.
+            checks = next(c for c in notebook.cells if c.metadata.get('stage') == 'training_checks')
+            runtime = (ASSETS / 'spirula_preprocess_runtime.py').read_text(encoding='utf8')
+            gate = (ROOT / 'backend/street/gate.py').read_text(encoding='utf8')
+            checks.source = (runtime.split('class Preprocessor:', 1)[0] + '\n' +
+                             gate.replace('from __future__ import annotations', ''))
             cell.source += f'\nTRAIN_QUALITY = {cfg["recipe"]!r}\nSFM_QUALITY = {sfm_quality!r}\n'
     notebook.metadata['pipeline'] = {'id': spec.pipeline, 'template_version': 1, 'spec': spec.model_dump(),
                                     'generator_commit': source.commit_sha}

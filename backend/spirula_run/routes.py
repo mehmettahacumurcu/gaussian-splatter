@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Literal
 
@@ -36,6 +37,8 @@ class ProbeRequest(BaseModel):
 class LocalStartRequest(BaseModel):
     input_mode: Literal["video", "images", "dataset"]
     input_path: str
+    additional_videos: list[str] = Field(default_factory=list, max_length=31)
+    mask_model_path: str | None = None
     settings: S.SpirulaSettings = Field(default_factory=S.SpirulaSettings)
     name: str = ""
 
@@ -134,6 +137,15 @@ def build_spirula_router(data_root: str | Path, get_manager: Callable[[], Any]) 
     @router.post("/spirula/local", status_code=202)
     def start_local(req: LocalStartRequest) -> dict:
         path = Path(req.input_path.strip().strip('"'))
+        videos = tuple(Path(p.strip().strip('"')).resolve() for p in req.additional_videos)
+        mask_model = Path(req.mask_model_path.strip().strip('"')).resolve() if req.mask_model_path else None
+        if mask_model and (req.input_mode != "video" or not mask_model.is_file()
+                           or mask_model.suffix.lower() != ".ggml"):
+            raise HTTPException(400, "Video için geçerli bir SAM 3 .ggml model dosyası seçin.")
+        if videos and (req.input_mode != "video" or not all(p.is_file() for p in videos)):
+            raise HTTPException(400, "Ek kaynaklar video dosyası olmalı.")
+        if len({p.resolve() for p in (path, *videos)}) != 1 + len(videos):
+            raise HTTPException(400, "Her video kaynağını bir kez seçin.")
         if not path.exists():
             raise HTTPException(400, f"Girdi bulunamadı: {path}")
         try:
@@ -141,12 +153,12 @@ def build_spirula_router(data_root: str | Path, get_manager: Callable[[], Any]) 
         except RunError as exc:
             raise HTTPException(400, str(exc)) from exc
         name = req.name.strip() or path.stem
-        run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{_slug(name)}"
+        run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}-{_slug(name)}"
         manager = get_manager()
         job = manager.create(scene=f"spirula-{run_id}")
         job_id = job.id
-        local_req = LocalRunRequest(run_id=run_id, input_mode=req.input_mode, input_path=path,
-                                    settings=req.settings, name=name)
+        local_req = LocalRunRequest(run_id=run_id, input_mode=req.input_mode, input_path=path.resolve(),
+                                    settings=req.settings, name=name, additional_videos=videos, mask_model=mask_model)
 
         def cancelled() -> bool:
             return bool(getattr(manager, "cancel_requested", lambda _id: False)(job_id))

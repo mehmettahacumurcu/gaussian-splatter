@@ -22,7 +22,7 @@ GPU, and run its cells. Each external-pipeline run gets a unique Drive folder.
 | Preset | Hybrid | Spirula |
 |---|---|---|
 | Baseline | 1M / 30k, 1920px | 1M / 30k, medium training quality |
-| Quality experiment | 3M / 50k, 1920px | 6M / 60k, high training quality |
+| Quality experiment | 3M / 50k, 1920px | 3M / 50k, high training quality |
 | Ultra experiment | 5M / 60k, 2560px | 10M / 80k, ultra training quality |
 
 Iterations and Gaussian budgets can be overridden. Presets are experiments,
@@ -44,6 +44,12 @@ Exit code 3 from SfM is followed by model inspection, not treated as total failu
 Geometry exit -11 is recoverable only when the completion marker and every
 selected image's decoded normal/depth output validate. Other failures propagate.
 Drive outages preserve local Spirula logs and offer an export retry cell.
+
+Enable **Check street reconstruction before training** for per-clip registration,
+timing, track and reprojection checks. A dataset prepared with the street check
+enabled retains it during training. Allowing partial reconstructions cannot
+override a failed street check. See [Sydney pilot](sydney-training.md) for the
+local two-clip example and [street evaluation](street-quality.md) for test splits.
 
 ## Command line
 

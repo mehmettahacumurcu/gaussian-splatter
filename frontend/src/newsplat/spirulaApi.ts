@@ -18,6 +18,8 @@ export interface SpirulaSettings {
   floater_suppression: "off" | "mild" | "strong";
   resolution_divisor: 1 | 2 | 4;
   allow_partial: boolean;
+  street_gate?: boolean;
+  street_min_sources?: number;
 }
 
 export interface PresetInfo {
@@ -78,6 +80,8 @@ export interface ResolvedRun {
   floater_suppression: string;
   resolution_divisor: number;
   allow_partial: boolean;
+  street_gate?: boolean;
+  street_min_sources?: number;
 }
 
 export interface EstimateResponse {
@@ -138,7 +142,8 @@ export function probeInput(input_mode: InputMode, input_path: string, fps: numbe
   return fetchJson<ProbeResult>("/spirula/probe", { ...json({ input_mode, input_path, fps }), ...init });
 }
 
-export function startLocalRun(req: { input_mode: InputMode; input_path: string; settings: SpirulaSettings; name?: string }) {
+export function startLocalRun(req: { input_mode: InputMode; input_path: string; settings: SpirulaSettings;
+  name?: string; additional_videos?: string[]; mask_model_path?: string }) {
   return fetchJson<{ job_id: string; run_id: string }>("/spirula/local", json(req));
 }
 

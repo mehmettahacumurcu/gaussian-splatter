@@ -60,6 +60,8 @@ export function notebookSpec(mode: InputMode, drivePath: string, s: SpirulaSetti
     fps: Math.max(1, Math.round(s.fps)),
     model_name: "0",
     allow_partial: s.allow_partial,
+    street_gate: !!s.street_gate,
+    street_min_sources: s.street_min_sources ?? 2,
     generate_depth: s.generate_depth,
     geometry_model: s.geometry_model,
     sfm_quality: s.sfm_quality,

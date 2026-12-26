@@ -18,6 +18,7 @@ class CoverageRequest(BaseModel):
     ply_path: str = ""    # optional explicit splat
     sparse_dir: str = ""  # optional explicit COLMAP model folder
     name: str = ""
+    street: bool = False
 
 
 class CoverageStarted(BaseModel):
@@ -56,7 +57,8 @@ def build_coverage_router(data_root: str | Path, get_manager: Callable[[], Any])
         def cancelled() -> bool:
             return bool(getattr(manager, "cancel_requested", lambda _id: False)(job_id))
 
-        manager.submit(job_id, lambda cb: run_coverage(store, result_id, name, ply, sparse, cb, cancelled))
+        manager.submit(job_id, lambda cb: run_coverage(store, result_id, name, ply, sparse, cb, cancelled,
+                                                      street=req.street))
         return CoverageStarted(job_id=job_id, coverage_id=result_id, ply_path=str(ply), sparse_dir=str(sparse))
 
     @router.get("/{result_id}")

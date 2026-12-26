@@ -46,6 +46,7 @@ export function CoveragePage({ active, prefill }: { active: boolean; prefill?: C
   const [path, setPath] = useState("");
   const [plyPath, setPlyPath] = useState("");
   const [sparseDir, setSparseDir] = useState("");
+  const [street, setStreet] = useState(false);
   useEffect(() => {
     if (!prefill) return;
     setPath(prefill.path);
@@ -108,7 +109,7 @@ export function CoveragePage({ active, prefill }: { active: boolean; prefill?: C
 
   const start = async () => {
     try {
-      const res = await startCoverage({ path: path.trim(), ply_path: plyPath.trim(), sparse_dir: sparseDir.trim() });
+      const res = await startCoverage({ path: path.trim(), ply_path: plyPath.trim(), sparse_dir: sparseDir.trim(), ...(street && { street }) });
       setRun({ kind: "running", jobId: res.job_id, coverageId: res.coverage_id, progress: 0, message: "Sırada" });
       poll(res.job_id, res.coverage_id);
     } catch (err) {
@@ -169,6 +170,11 @@ export function CoveragePage({ active, prefill }: { active: boolean; prefill?: C
             <input value={sparseDir} onChange={(e) => setSparseDir(e.target.value)} />
           </label>
         </details>
+        <label className="coverage-inline">
+          <input type="checkbox" checked={street} onChange={(e) => setStreet(e.target.checked)} />
+          Sokak analizi
+        </label>
+        {street && <p className="muted">Her rotadan eşit aralıklarla örnek alır. Tek kaynaktan veya dar açıdan görülen bölgeleri zayıf sayar.</p>}
         <button
           type="button"
           className="btn-primary"
@@ -221,9 +227,17 @@ export function CoveragePage({ active, prefill }: { active: boolean; prefill?: C
             <dl className="coverage-stats">
               <dt>Splat</dt><dd>{selected.summary.opaque_splats.toLocaleString()} opak / {selected.summary.splats.toLocaleString()}</dd>
               <dt>Kamera</dt><dd>{selected.cameras - selected.test_views} eğitim{selected.test_views ? ` + ${selected.test_views} test` : ""}</dd>
-              <dt>Zayıf</dt><dd>{pct(selected.summary.weak_share)} <small>(≤5 kamera)</small></dd>
+              <dt>Zayıf</dt><dd>{pct(selected.summary.weak_share)} {!selected.summary.street && <small>(≤5 kamera)</small>}</dd>
               <dt>Hiç görülmemiş</dt><dd>{pct(selected.summary.unseen_share)}</dd>
               <dt>Medyan görüş</dt><dd>{selected.summary.count_percentiles["50"] ?? "-"}</dd>
+              {selected.summary.street && <>
+                <dt>Örnek kamera</dt><dd>{selected.summary.street.sampled_cameras}</dd>
+                <dt>En az iki kaynak</dt><dd>{pct(selected.summary.street.multi_source_share)}</dd>
+                <dt>{selected.summary.street.min_angle_deg}° altı</dt><dd>{pct(selected.summary.street.narrow_angle_share)}</dd>
+                {view?.empty_share != null && <>
+                  <dt>Karede boş alan</dt><dd>{pct(view.empty_share)} · {view.source}</dd>
+                </>}
+              </>}
             </dl>
             <p className="muted">
               Hiç çekilmemiş yerde splat da oluşmaz: haritada boş/siyah kalan yerler de eksik sayılır.

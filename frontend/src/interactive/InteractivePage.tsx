@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Scene } from './Scene'
+import { StreetViewer } from './StreetViewer'
 import { HUD } from './HUD'
 import { WorldSelector, type WorldEntry } from './WorldSelector'
 import type { PickupState } from './types'
@@ -15,9 +16,10 @@ export function InteractivePage() {
     const onKey = (e: KeyboardEvent) => {
       if (e.code === 'KeyF' && !e.repeat) setFlyMode((prev) => !prev)
     }
+    if (selectedWorld?.street) return
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  }, [selectedWorld])
 
   return (
     <div style={{ width: '100%', height: '100%', position: 'relative' }}>
@@ -28,7 +30,7 @@ export function InteractivePage() {
           display: 'flex', alignItems: 'center', gap: 6,
         }}
       >
-        <button
+        {!selectedWorld?.street && <button
           onClick={() => setFlyMode((prev) => !prev)}
           title="Toggle fly / collision mode (F)"
           style={{
@@ -43,11 +45,15 @@ export function InteractivePage() {
           }}
         >
           {flyMode ? 'FLY [F]' : 'Walk [F]'}
-        </button>
+        </button>}
         <WorldSelector value={selectedWorld?.slug ?? null} onChange={setSelectedWorld} />
       </div>
-      <Scene world={selectedWorld} onStateChange={setPickupState} flyMode={flyMode} />
-      <HUD pickupState={pickupState} flyMode={flyMode} />
+      {selectedWorld?.street ? (
+        <StreetViewer key={selectedWorld.slug} slug={selectedWorld.slug} />
+      ) : <>
+        <Scene world={selectedWorld} onStateChange={setPickupState} flyMode={flyMode} />
+        <HUD pickupState={pickupState} flyMode={flyMode} />
+      </>}
     </div>
   )
 }

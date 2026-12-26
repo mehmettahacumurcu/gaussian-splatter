@@ -41,6 +41,8 @@ class SpirulaSettings(BaseModel):
     floater_suppression: Literal["off", "mild", "strong"] = "off"
     resolution_divisor: Literal[1, 2, 4] = 1
     allow_partial: bool = False
+    street_gate: bool = False
+    street_min_sources: int = Field(default=2, ge=1, le=32)
 
 
 @dataclass(frozen=True)
@@ -56,6 +58,8 @@ class ResolvedRun:
     floater_suppression: str
     resolution_divisor: int
     allow_partial: bool
+    street_gate: bool
+    street_min_sources: int
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -75,6 +79,8 @@ def resolve(settings: SpirulaSettings) -> ResolvedRun:
         floater_suppression=settings.floater_suppression,
         resolution_divisor=settings.resolution_divisor,
         allow_partial=settings.allow_partial,
+        street_gate=settings.street_gate,
+        street_min_sources=settings.street_min_sources,
     )
 
 
@@ -82,17 +88,20 @@ def frame_skip(source_fps: float, target_fps: float) -> int:
     return max(1, round(source_fps / target_fps))
 
 
-def extract_args(binary: str, video: str, out: str, skip: int, device: str = "auto") -> list[str]:
+def extract_args(binary: str, video: str, out: str, skip: int, device: str = "auto",
+                 adaptive: bool = True) -> list[str]:
     return [binary, "sam", "extract", video, "--out", out, "--skip", str(skip), "--quality", "101",
-            "--adaptive", "--device", device, "--lang", "en"]
+            *(["--adaptive"] if adaptive else ["--keep", "1"]), "--device", device, "--lang", "en"]
 
 
 def sfm_args(binary: str, images: str, dataset: str, run: ResolvedRun, capture_kind: str,
-             device: str = "auto") -> list[str]:
+             device: str = "auto", sequences: tuple[str, ...] = ()) -> list[str]:
     args = [binary, "sfm", "auto", images, "--output", dataset, "--quality", run.sfm_quality,
             "--data-type", capture_kind, "--pairs", "auto", "--device", device, "--lang", "en"]
     if capture_kind == "video":
-        args += ["--sequence", ".", "--prefilter-sequential"]
+        args += ["--camera-mode", "folder", "--prefilter-sequential"]
+        for prefix in sequences or (".",):
+            args += ["--sequence", prefix]
     return args
 
 
@@ -115,7 +124,10 @@ def train_args(binary: str, dataset: str, recon_dir: str, out_prefix: str, run: 
             "--steps-per-save", str(CHECKPOINT_INTERVAL), "--save-full-checkpoint", "true",
             "--save-only-latest-checkpoint", "true",
             "--train-resolution-divisor", str(run.resolution_divisor), "--sh-degree", "3",
-            "--cache-images", "disk",
+            # Filename mode requires a train/eval tag on *every* frame. The runner
+            # rejects reserved frames before SfM, so only training images are present.
+            "--cache-images", "disk", "--eval-mode", "all",
+            "--mask-dir", "masks", "--load-masks", "1", "--flip-mask", "0", "--apply-loss-for-mask", "0",
             "--load-normals", "true", "--normal-supervision-weight", "0.01",
             "--load-depths", "true" if run.generate_depth else "false",
             "--depth-supervision-weight", "0.01" if run.generate_depth else "0",

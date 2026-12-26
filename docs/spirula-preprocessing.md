@@ -8,6 +8,14 @@ Open **Notebook → Pipeline → Spirula dataset hazırlama (yalnız preprocessi
 4. Download the notebook, select an NVIDIA GPU in Colab, and run its cells in order. This notebook never starts Gaussian training.
 5. Use the printed `dataset.zip` path in a separate training notebook. Review coverage and components first.
 
+**Sokak çekimini denetle** adds a [street report](street-quality.md) before
+geometry. Each input must contribute to a connected reconstruction. The
+training notebook checks the dataset again even when the partial-model
+override is enabled. For ordinary video use regular sampling. Adaptive sampling
+requires actual per-frame times in `timestamps.json`. A nominal FPS estimate
+is labeled as such. See [Sydney pilot](sydney-training.md) for separate
+per-clip static and SAM masks.
+
 The screen takes its field definitions/defaults/validation from the backend. **Hazır ayar olarak kaydet** downloads the complete settings and source paths as JSON. **Hazır ayar yükle** validates that JSON before replacing the current form. These are this app's presets, not Spirula desktop's preset format.
 
 ## Outputs

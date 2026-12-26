@@ -76,6 +76,68 @@ def test_spirula_notebook_matches_local_settings():
     assert "'--floater-suppression', FLOATER_SUPPRESSION" in src
 
 
+def test_spirula_generated_gate_and_geometry_cells(tmp_path, monkeypatch):
+    """Execute generated cells with a fake external CLI, including Windows without symlinks."""
+    import shutil
+    from pathlib import Path
+    from PIL import Image
+    from tests.spirula_run.fake_spirula import write_images_bin
+
+    nb = build_pipeline_notebook(PipelineNotebookSpec(
+        pipeline='spirula', input_mode='dataset_folder', input_path='data/AB',
+        street_gate=True, street_min_sources=2, allow_partial=True), source=SOURCE)
+    cells = {cell.id: cell.source for cell in nb.cells if cell.cell_type == 'code'}
+    dataset = tmp_path / 'dataset'
+    names = {f'{clip}/{i:03d}.jpg' for clip in ('A', 'B') for i in range(10)}
+    for name in names:
+        image = dataset / 'images' / name
+        mask = dataset / 'masks' / Path(name).with_suffix('.png')
+        image.parent.mkdir(parents=True, exist_ok=True)
+        mask.parent.mkdir(parents=True, exist_ok=True)
+        Image.new('RGB', (32, 24)).save(image)
+        Image.new('L', (32, 24), 255).save(mask)
+    write_images_bin(dataset / 'sparse/0/images.bin', sorted(names)[:2])
+    write_images_bin(dataset / 'sparse/1/images.bin', sorted(names))
+
+    def require(condition, message, stage):
+        if not condition:
+            raise RuntimeError(message)
+
+    def geometry(label, args, **kwargs):
+        root = Path(args[2])
+        for name in names:
+            for kind, mode in [('normals', 'RGB'), ('depths', 'I;16')]:
+                path = root / kind / Path(name).with_suffix('.png')
+                path.parent.mkdir(parents=True, exist_ok=True)
+                Image.new(mode, (32, 24), 120).save(path)
+        assert kwargs['accepted_exit_codes'] == (0, -11)
+        return 'done: 20 written, 0 already there\nEXIT_CODE: -11'
+
+    ns = dict(WORK=tmp_path, OUT=tmp_path / 'outputs', DATASET=dataset, IMAGE_DIR=dataset / 'images', manifest={},
+              require=require, run_logged=geometry, save_manifest=lambda: None, BINARY='spirula',
+              GPU_SELECTOR='auto', sync_dataset_snapshot=lambda: None, image_name_set=names)
+    exec(cells['ultra-02'], ns)
+    exec(cells['spirula-checks'], ns)
+    assert ns['STREET_GATE'] and ns['STREET_MIN_SOURCES'] == 2
+    best, sfm = ns['select_training_model'](dataset, names)
+    ns.update(RECON_DIR=best, coverage=sfm['coverage'], dominant_share=sfm['dominant_component_share'],
+              required_sources=2)
+    ns['manifest']['inputs'] = ns['validate_training_inputs'](dataset, names)
+    with pytest.raises(RuntimeError, match='Sokak'):
+        exec(cells['ultra-14'], ns)
+    assert ns['TRAIN_DATASET'] is None
+    ns['check_street'] = lambda *a, **kw: {'passed': True, 'model_path': str(best), 'failures': []}
+    monkeypatch.setattr(Path, 'symlink_to', lambda path, target, **kw: shutil.copytree(target, path))
+    exec(cells['ultra-14'], ns)
+    assert (ns['TRAIN_DATASET'] / 'masks/B/009.png').exists()
+    assert ns['registered_names'](ns['TRAIN_DATASET'] / 'sparse/0/images.bin') == sorted(names)
+    exec(cells['ultra-16'], ns)
+    assert ns['manifest']['geometry']['depth_map_count'] == 20
+    exec(cells['ultra-18'].split('def mirror_completed_checkpoint', 1)[0], ns)
+    assert ns['args'][ns['args'].index('--apply-loss-for-mask') + 1] == '0'
+    assert ns['args'][ns['args'].index('--mask-dir') + 1] == 'masks'
+
+
 @pytest.mark.parametrize('kwargs', [
     dict(pipeline='hybrid', input_mode='video', input_path='x'),
     dict(pipeline='native', input_mode='dataset_zip', input_path='x'),

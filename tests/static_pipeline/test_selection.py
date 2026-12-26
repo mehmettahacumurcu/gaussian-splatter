@@ -1230,7 +1230,7 @@ def test_ffmpeg_argv_owns_rotation_once_and_keeps_paths_atomic(
                 stdout=json.dumps(probe_payload),
                 stderr="",
             )
-        script_index = args.index("-filter_script:v") + 1
+        script_index = args.index("-/filter:v") + 1
         scripts.append(Path(args[script_index]).read_text(encoding="utf-8"))
         return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 
@@ -1243,7 +1243,7 @@ def test_ffmpeg_argv_owns_rotation_once_and_keeps_paths_atomic(
     ffmpeg_argv = captured[-1]
     assert ffmpeg_argv.index("-noautorotate") < ffmpeg_argv.index("-i")
     assert str(video) in ffmpeg_argv
-    assert ffmpeg_argv[ffmpeg_argv.index("-vsync") + 1] == "0"
+    assert ffmpeg_argv[ffmpeg_argv.index("-fps_mode") + 1] == "passthrough"
     assert "-start_number" in ffmpeg_argv
     assert "frame_%06d.png" in ffmpeg_argv[-1]
     assert "scale=" in scripts[-1]
@@ -1251,6 +1251,35 @@ def test_ffmpeg_argv_owns_rotation_once_and_keeps_paths_atomic(
         assert "transpose=" not in scripts[-1] and "rotate=" not in scripts[-1]
     else:
         assert expected_filter in scripts[-1]
+
+
+@pytest.mark.parametrize("option", ["/filter:v", "fps_mode", None])
+def test_ffmpeg_retries_only_unsupported_modern_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: str | None,
+) -> None:
+    backend = FfmpegMediaBackend()
+    monkeypatch.setattr(backend, "probe_video", lambda _: VideoProbe(640, 480, 30, 0))
+    commands = []
+
+    def fake_run(args, **kwargs):
+        commands.append(args)
+        if "-/filter:v" in args:
+            error = f"Unrecognized option '{option}'." if option else "Invalid data found"
+            raise subprocess.CalledProcessError(1, args, stderr=error)
+        assert args[args.index("-vsync") + 1] == "0"
+        script = Path(args[args.index("-filter_script:v") + 1])
+        assert script.read_text(encoding="utf-8") == "select='eq(n,0)+eq(n,5)'"
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    if option:
+        backend.extract_video_indices(tmp_path / "capture.mp4", (0, 5), tmp_path / "out", None)
+        assert len(commands) == 2
+    else:
+        with pytest.raises(subprocess.CalledProcessError):
+            backend.extract_video_indices(tmp_path / "capture.mp4", (0, 5), tmp_path / "out", None)
+        assert len(commands) == 1
+    assert not list(tmp_path.glob("*.ffilter"))
 
 
 def test_ffprobe_prefers_display_matrix_rotation_and_scale_does_not_upsize(
@@ -1279,7 +1308,7 @@ def test_ffprobe_prefers_display_matrix_rotation_and_scale_does_not_upsize(
                 stderr="",
             )
         scripts.append(
-            Path(args[args.index("-filter_script:v") + 1]).read_text(encoding="utf-8")
+            Path(args[args.index("-/filter:v") + 1]).read_text(encoding="utf-8")
         )
         return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 

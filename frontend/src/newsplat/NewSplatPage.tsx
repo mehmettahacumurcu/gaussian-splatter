@@ -24,6 +24,7 @@ const CAP_CHIPS = [1e6, 3e6, 6e6, 10e6, 50e6];
 const DEFAULT_SETTINGS: SpirulaSettings = {
   preset: "quality", iterations: null, cap_max: null, fps: 4, sfm_quality: null, geometry_model: "moge2-vitb",
   generate_depth: true, appearance: true, floater_suppression: "off", resolution_divisor: 1, allow_partial: false,
+  street_gate: false, street_min_sources: 2,
 };
 
 const MODES: { id: InputMode; label: string; hint: string; placeholder: string }[] = [
@@ -50,6 +51,8 @@ export function NewSplatPage({ active = true, onLocalStarted }: Props) {
   const [infoError, setInfoError] = useState("");
   const [mode, setMode] = useState<InputMode>("video");
   const [path, setPath] = useState("");
+  const [secondVideo, setSecondVideo] = useState("");
+  const [maskModel, setMaskModel] = useState("");
   const [name, setName] = useState("");
   const [settings, setSettings] = useState<SpirulaSettings>(DEFAULT_SETTINGS);
   const [capText, setCapText] = useState("");
@@ -110,6 +113,9 @@ export function NewSplatPage({ active = true, onLocalStarted }: Props) {
   }, [active, settings, probe?.width, probe?.height, tick]);
 
   const preset = info?.presets[settings.preset];
+  const videoB = mode === "video" ? secondVideo.trim() : "";
+  const modelFile = mode === "video" ? maskModel.trim() : "";
+  const runSettings = mode === "video" ? { ...settings, street_min_sources: videoB ? 2 : 1 } : settings;
   const resolved = estimate?.resolved;
   const local = estimate?.estimates.find((e) => e.gpu === "local");
   const drivePath = useMemo(() => driveOverride.trim() || driveRelative(path, driveRoot) || "", [driveOverride, path, driveRoot]);
@@ -142,7 +148,9 @@ export function NewSplatPage({ active = true, onLocalStarted }: Props) {
       `Tahmini VRAM (${formatGb(local.vram_mib)}) bu PC'deki boş belleği aşıyor. Yine de başlatılsın mı?`)) return;
     setBusy("local"); setError("");
     try {
-      const res = await startLocalRun({ input_mode: mode, input_path: path, settings, name: name.trim() || undefined });
+      const res = await startLocalRun({ input_mode: mode, input_path: path, settings: runSettings,
+        name: name.trim() || undefined, additional_videos: videoB ? [videoB] : undefined,
+        mask_model_path: modelFile || undefined });
       onLocalStarted?.(res.job_id, res.run_id);
     } catch (e) {
       if (alive.current) setError(String(e));
@@ -154,7 +162,7 @@ export function NewSplatPage({ active = true, onLocalStarted }: Props) {
   async function makeNotebook() {
     setBusy("notebook"); setError(""); setArtifact(null);
     try {
-      const nb = await generatePipelineNotebook(notebookSpec(mode, drivePath, settings));
+      const nb = await generatePipelineNotebook(notebookSpec(mode, drivePath, runSettings));
       if (alive.current) setArtifact(nb);
     } catch (e) {
       if (alive.current) setError(String(e));
@@ -165,7 +173,9 @@ export function NewSplatPage({ active = true, onLocalStarted }: Props) {
 
   const modeInfo = MODES.find((m) => m.id === mode)!;
   const canLocal = !!info?.available && !!path.trim() && !probeError && !busy;
-  const notebookBlocked = mode !== "video" && probe && probe.kind !== "video" && !probe.images_subdir && !drivePath.toLowerCase().endsWith(".zip")
+  const notebookBlocked = videoB || modelFile
+    ? "Çoklu video veya maske için önce Spirula dataset hazırlama notebook’unu kullanın. Sonra Dataset ZIP seçin."
+    : mode !== "video" && probe && probe.kind !== "video" && !probe.images_subdir && !drivePath.toLowerCase().endsWith(".zip")
     ? "Notebook için klasörde images/ alt klasörü olmalı." : "";
   const canNotebook = !!drivePath && !notebookBlocked && !busy;
 
@@ -196,6 +206,29 @@ export function NewSplatPage({ active = true, onLocalStarted }: Props) {
             </label>
             {probeError && <p className="ns-msg ns-err" role="alert">{probeError}</p>}
             {probe && <ProbeLine probe={probe} fps={settings.fps} />}
+            {mode === "video" && <details>
+              <summary>İkinci video ve maskeleme (yerel)</summary>
+              <label className="ns-field">
+                <span className="ns-label">İkinci video dosyası</span>
+                <input value={secondVideo} onChange={(e) => { setSecondVideo(e.target.value); setArtifact(null); }}
+                  placeholder="B.mp4" spellCheck={false} />
+                <span className="ns-hint">Her klip ayrı kamerayla işlenir. Tahmin ilk klibe aittir.</span>
+              </label>
+              <label className="ns-field">
+                <span className="ns-label">SAM 3 model dosyası</span>
+                <input value={maskModel} onChange={(e) => { setMaskModel(e.target.value); setArtifact(null); }}
+                  placeholder="sam3-q4_0.ggml" spellCheck={false} />
+                <span className="ns-hint">Model seçerseniz insanlar ve araçlar maskelenir. Park eden araçlar da gizlenebilir.</span>
+              </label>
+            </details>}
+            <Check checked={!!settings.street_gate} onChange={(v) => update({ street_gate: v, allow_partial: false })}
+              label="Sokak çekimini denetle" hint="Klip başına kayıt, zaman boşlukları, ortak noktalar ve kamera hataları denetlenir." />
+            {settings.street_gate && mode !== "video" && <label className="ns-field">
+              <span className="ns-label">En az kaç klip olmalı?</span>
+              <input type="number" min={1} max={32} value={settings.street_min_sources ?? 2}
+                onChange={(e) => update({ street_min_sources: Math.min(32, Math.max(1, Number(e.target.value) || 1)) })} />
+              <span className="ns-hint">Her klibi images/ içinde ayrı klasöre koyun. Varsa masks/ altında aynı klasörleri kullanın.</span>
+            </label>}
             <label className="ns-field ns-field-narrow">
               <span className="ns-label">Koşu adı <em>isteğe bağlı</em></span>
               <input value={name} onChange={(e) => setName(e.target.value)} placeholder="oda2" />
@@ -244,7 +277,7 @@ export function NewSplatPage({ active = true, onLocalStarted }: Props) {
                 </select>
                 <span className="ns-hint">Küçültmek detayı da düşürür.</span>
               </label>
-              {mode === "video" && (
+              {(mode === "video" || settings.street_gate) && (
                 <label className="ns-field">
                   <span className="ns-label">Kare hızı</span>
                   <input type="number" min={1} max={30} step={1} value={settings.fps}
@@ -287,8 +320,8 @@ export function NewSplatPage({ active = true, onLocalStarted }: Props) {
                     label="Fotoğraf başına renk düzeltmesi" hint="Pozlama/beyaz dengesi farklarını emer. Kapatırsan renk farkları splata işlenir." />
                   <Check checked={settings.generate_depth} onChange={(v) => update({ generate_depth: v })}
                     label="Derinlik rehberi" hint="MoGe-2 derinlik haritalarını eğitime katar." />
-                  <Check checked={settings.allow_partial} onChange={(v) => update({ allow_partial: v })}
-                    label="Kısmi SfM modeline izin ver" hint="Karelerin %80'i kaydedilemezse durmak yerine en büyük parçayla devam eder." />
+                  {!settings.street_gate && <Check checked={settings.allow_partial} onChange={(v) => update({ allow_partial: v })}
+                    label="Kısmi SfM modeline izin ver" hint="Karelerin %80'i kaydedilemezse durmak yerine en büyük parçayla devam eder." />}
                 </div>
               </div>
             </details>

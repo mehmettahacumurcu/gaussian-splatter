@@ -56,6 +56,21 @@ beforeEach(() => {
 });
 
 describe("NewSplatPage", () => {
+  it("keeps the second clip and SAM settings local", async () => {
+    api.startLocalRun.mockResolvedValue({ job_id: "j1", run_id: "r1" });
+    render(<NewSplatPage />);
+    await screen.findByRole("button", { name: /Önerilen/ });
+    fireEvent.change(screen.getByPlaceholderText(/\\inputs\\oda/), { target: { value: "A.mp4" } });
+    fireEvent.change(screen.getByPlaceholderText("B.mp4"), { target: { value: "B.mp4" } });
+    fireEvent.change(screen.getByPlaceholderText("sam3-q4_0.ggml"), { target: { value: "test.ggml" } });
+    fireEvent.click(screen.getByText("Sokak çekimini denetle"));
+    fireEvent.click(screen.getByRole("button", { name: "Local başlat" }));
+    await waitFor(() => expect(api.startLocalRun).toHaveBeenCalledWith(expect.objectContaining({
+      input_path: "A.mp4", additional_videos: ["B.mp4"], mask_model_path: "test.ggml",
+      settings: expect.objectContaining({ street_gate: true, street_min_sources: 2 }),
+    })));
+  });
+
   it("shows the live VRAM estimate and updates it when the splat cap changes", async () => {
     render(<NewSplatPage />);
     expect(await screen.findByRole("button", { name: /Önerilen/ })).toHaveAttribute("aria-pressed", "true");

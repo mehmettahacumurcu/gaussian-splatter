@@ -1,9 +1,11 @@
-"""Sub-project B — single-image full-scene splat reconstruction.
-
-Spec: docs/superpowers/specs/2026-05-19-single-image-fullscene-splat-design.md
-
-Public entry: backend.image_to_scene.runner.run_image_to_scene(...)
-"""
-from .runner import run_image_to_scene  # re-export
+"""Image-based reconstruction and CPU-only walkable-world packaging."""
 
 __all__ = ["run_image_to_scene"]
+
+
+def __getattr__(name):
+    # Street exports do not require the diffusion, PyTorch or CUDA stack.
+    if name == "run_image_to_scene":
+        from .runner import run_image_to_scene
+        return run_image_to_scene
+    raise AttributeError(name)

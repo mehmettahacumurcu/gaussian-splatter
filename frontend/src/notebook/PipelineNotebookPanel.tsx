@@ -18,6 +18,8 @@ export interface TrainingPipelineNotebookSpec {
   fps: number;
   model_name: string;
   allow_partial: boolean;
+  street_gate?: boolean;
+  street_min_sources?: number;
   generate_depth: boolean;
   geometry_model: "moge2-vits" | "moge2-vitb" | "moge2-vitl";
   sfm_quality: "high" | "extreme" | null;
@@ -61,6 +63,8 @@ export function PipelineNotebookPanel({ pipeline }: { pipeline: TrainingPipeline
   const [fps, setFps] = useState("4");
   const [model, setModel] = useState("0");
   const [partial, setPartial] = useState(false);
+  const [street, setStreet] = useState(false);
+  const [minSources, setMinSources] = useState(2);
   const [depth, setDepth] = useState(true);
   const [geometry, setGeometry] = useState<TrainingPipelineNotebookSpec["geometry_model"]>("moge2-vitb");
   const [sfm, setSfm] = useState<"high" | "extreme">("high");
@@ -83,6 +87,7 @@ export function PipelineNotebookPanel({ pipeline }: { pipeline: TrainingPipeline
         iterations: iterations ? Number(iterations) : null,
         max_gaussians: cap ? Number(cap) : null, fps: Number(fps), model_name: model,
         allow_partial: partial, generate_depth: depth, geometry_model: geometry, sfm_quality: sfm,
+        ...(pipeline === "spirula" && street && { street_gate: true, street_min_sources: mode === "video" ? 1 : minSources }),
       });
       if (alive.current) setArtifact(result);
     } catch (err) {
@@ -118,7 +123,14 @@ export function PipelineNotebookPanel({ pipeline }: { pipeline: TrainingPipeline
           <label>SfM quality<select value={sfm} onChange={(e) => setSfm(e.target.value as typeof sfm)}><option value="high">High</option><option value="extreme">Extreme</option></select></label>
           <label>Geometry model<select value={geometry} onChange={(e) => setGeometry(e.target.value as typeof geometry)}><option value="moge2-vits">MoGe2 small</option><option value="moge2-vitb">MoGe2 base</option><option value="moge2-vitl">MoGe2 large</option></select></label>
           <label><input type="checkbox" checked={depth} onChange={(e) => setDepth(e.target.checked)} /> Generate depth guidance</label>
-          <label><input type="checkbox" checked={partial} onChange={(e) => setPartial(e.target.checked)} /> Allow training only the largest component when reconstruction is incomplete</label>
+          <label><input type="checkbox" checked={street} onChange={(e) => { setStreet(e.target.checked); setPartial(false); }} /> Check street reconstruction before training</label>
+          {street && mode !== "video" && <>
+            <label>Minimum street clips<input type="number" min="1" max="32" required value={minSources}
+              onChange={(e) => setMinSources(Number(e.target.value))} /></label>
+            <label>Fallback frame rate (FPS)<input type="number" min="1" max="30" required value={fps}
+              onChange={(e) => setFps(e.target.value)} /></label>
+          </>}
+          {!street && <label><input type="checkbox" checked={partial} onChange={(e) => setPartial(e.target.checked)} /> Allow training only the largest component when reconstruction is incomplete</label>}
         </>}
         <p>Download creates a notebook only. Select a GPU and start it in Colab. Results and logs are saved to a separate Drive run folder.</p>
         <button type="submit" className="nb-generate-button" disabled={!path.ok || !defaults || loading}>{loading ? "Generating notebook…" : "Generate and download notebook"}</button>

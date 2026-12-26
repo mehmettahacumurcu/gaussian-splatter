@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -150,6 +151,108 @@ def test_run_local_needs_enough_images(tmp_path, fake_binary):
     images = _images(tmp_path / "capture", n=3)
     with pytest.raises(RunError, match="En az 10"):
         run_local(LocalRunRequest("r4", "images", images, S.SpirulaSettings()), tmp_path / "data", lambda *a: None)
+
+
+def test_two_videos_mask_handoff_and_sequences(tmp_path, fake_binary, monkeypatch):
+    from backend.spirula_run import runner
+    monkeypatch.setattr(runner, "_video_fps", lambda p: 30.0)
+    clip_a, clip_b = tmp_path / "A.mp4", tmp_path / "B.mp4"
+    clip_a.touch()
+    clip_b.touch()
+    req = LocalRunRequest("ab", "video", clip_a, S.SpirulaSettings(), additional_videos=(clip_b,),
+                          mask_model=tmp_path / "sam.ggml")
+    run_local(req, tmp_path, lambda *a: None)
+    ws = tmp_path / "spirula/ab"
+    manifest = json.loads((ws / "manifest.json").read_text(encoding="utf8"))
+    assert manifest["inputs"]["masks"] == 24
+    assert (ws / "train_dataset/masks/input_02/00001.png").exists()
+    sfm, train = manifest["commands"]["sfm"], manifest["commands"]["train"]
+    assert [sfm[i+1] for i, v in enumerate(sfm) if v == "--sequence"] == ["input_01", "input_02"]
+    assert train[train.index("--apply-loss-for-mask")+1] == "0"
+    assert train[train.index("--load-masks")+1] == "1"
+    assert len(manifest["training_identity"]["names"]) == 24
+    assert manifest["geometry"] == {"normals": 24, "depths": 24}
+
+
+def test_selected_component_is_copied_and_hashed(tmp_path, fake_binary):
+    from .fake_spirula import write_images_bin
+    from backend.street.gate import file_digest
+    source = tmp_path / "source"
+    images = _images(source / "images/A")
+    names = sorted("A/" + f.name for f in images.iterdir())
+    write_images_bin(source / "sparse/0/images.bin", names[:2])
+    write_images_bin(source / "sparse/1/images.bin", names[2:])
+    run_local(LocalRunRequest("selected", "dataset", source, S.SpirulaSettings()), tmp_path, lambda *a: None)
+    ws = tmp_path / "spirula/selected"
+    manifest = json.loads((ws / "manifest.json").read_text(encoding="utf8"))
+    assert manifest["sfm"]["selected_model"] == "1"
+    assert manifest["sfm"]["union_coverage"] == 1.0
+    assert manifest["sfm"]["selected_coverage"] == pytest.approx(10 / 12)
+    identity = manifest["training_identity"]
+    assert identity["model"] == "train_dataset/sparse/0"
+    assert identity["hashes"]["images.bin"] == file_digest(source / "sparse/1/images.bin")
+    assert identity["names"] == names[2:]
+
+
+@pytest.mark.parametrize("reserved", ["test_", "EVAL_", "buffer", "incomplete_masks"])
+def test_no_sfm_after_invalid_input(tmp_path, fake_binary, reserved):
+    source = tmp_path / "source"
+    images = _images(source / "images/B")
+    if reserved == "buffer":
+        (source / "holdout.json").write_text(json.dumps({"test": ["B/t.jpg"], "buffer": ["B/00001.jpg"]}))
+    elif reserved == "incomplete_masks":
+        (source / "masks").mkdir()
+    else:
+        (images / "00001.jpg").rename(images / (reserved + "00001.jpg"))
+    with pytest.raises(RunError, match="test/buffer|Missing mask"):
+        run_local(LocalRunRequest("r", "dataset", source, S.SpirulaSettings(allow_partial=True)),
+                  tmp_path, lambda *a: None)
+    assert not (tmp_path / "spirula/r/logs/sfm.log").exists()
+
+
+def test_street_gate_cannot_be_overridden_by_allow_partial(tmp_path, fake_binary):
+    images = _images(tmp_path / "source/images/A")
+    settings = S.SpirulaSettings(street_gate=True, allow_partial=True)
+    with pytest.raises(RunError, match="too_few_sources"):
+        run_local(LocalRunRequest("r", "images", images.parent.parent, settings), tmp_path, lambda *a: None)
+    assert not (tmp_path / "spirula/r/logs/geometry.log").exists()
+
+
+def test_holdout_digest_excludes_renamed_test_frame(tmp_path):
+    from backend.notebooks.templates.spirula_preprocess_runtime import validate_training_inputs
+    from backend.street.gate import file_digest
+    photos = _images(tmp_path / "images", 1)
+    digest = file_digest(photos / "00000.jpg")
+    spec = {"test": ["B/009.jpg"], "train": ["00000.jpg"],
+            "sha256": {"00000.jpg": digest, "B/009.jpg": digest}}
+    (tmp_path / "holdout.json").write_text(json.dumps(spec))
+    with pytest.raises(ValueError, match="renamed test"):
+        validate_training_inputs(tmp_path, ["00000.jpg"])
+
+
+def test_invalid_geometry_despite_successful_process_stops_train(tmp_path, fake_binary, monkeypatch):
+    monkeypatch.setenv("FAKE_BROKEN_MAP", "1")
+    images = _images(tmp_path / "capture")
+    with pytest.raises(RunError, match="unreadable geometry"):
+        run_local(LocalRunRequest("r", "images", images, S.SpirulaSettings()), tmp_path, lambda *a: None)
+    assert not (tmp_path / "spirula/r/logs/train.log").exists()
+
+
+@pytest.mark.parametrize("prefix", ["frame_", ""])
+def test_mask_packaging_preserves_subset_stems_and_rejects_mixed_names(tmp_path, prefix):
+    from PIL import Image
+    from backend.spirula_run.masks import mask_clip
+    frames, raw = tmp_path / "frames", tmp_path / "raw"
+    frames.mkdir()
+    raw.mkdir()
+    for i in range(2):
+        Image.new("RGB", (16, 10)).save(frames / f"B_{i*2:05d}.jpg")
+        Image.new("L", (16, 10), 255).save(raw / f"{prefix}{i:05d}.png")
+    assert mask_clip("", frames, tmp_path / "masks", None, tracked=raw) == 2
+    assert (tmp_path / "masks/B_00002.png").exists()
+    (raw / f"{prefix}00000.png").rename(raw / ("frame_00000.png" if not prefix else "00000.png"))
+    with pytest.raises(ValueError, match="contiguous"):
+        mask_clip("", frames, tmp_path / "other", None, tracked=raw)
 
 
 # --- routes ---------------------------------------------------------------------

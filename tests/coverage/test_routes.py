@@ -26,7 +26,7 @@ class FakeManager:
         self.results[job_id] = runner(lambda *a, **k: None)
 
 
-def fake_run(store, result_id, name, ply, sparse, on_progress, cancelled):
+def fake_run(store, result_id, name, ply, sparse, on_progress, cancelled, *, street=False):
     """Writes what run_coverage writes, without the GPU."""
     tmp = store.tmp_dir(result_id)
     write_splat(tmp / "heat.ply", plane_cloud(3))
@@ -39,7 +39,7 @@ def fake_run(store, result_id, name, ply, sparse, on_progress, cancelled):
             "cameras": 1, "test_views": 0, "up": [0, 0, 1], "summary": {"weak_share": 0.1}}
     (tmp / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
     store.publish(result_id, tmp)
-    return {"coverage_id": result_id}
+    return {"coverage_id": result_id, **({"street": True} if street else {})}
 
 
 def _client(tmp_path, monkeypatch):
@@ -96,3 +96,10 @@ def test_unknown_or_malicious_ids_are_404(tmp_path, monkeypatch):
     assert client.get("/coverage/nope-123").status_code == 404
     assert client.get("/coverage/..%2F..%2Fetc").status_code == 404
     assert client.delete("/coverage/nope-123").status_code == 404
+
+
+def test_street_mode_is_opt_in(tmp_path, monkeypatch):
+    client, manager = _client(tmp_path, monkeypatch)
+    run = _run_folder(tmp_path / "street")
+    res = client.post("/coverage", json={"path": str(run), "street": True})
+    assert manager.results[res.json()["job_id"]]["street"] is True
